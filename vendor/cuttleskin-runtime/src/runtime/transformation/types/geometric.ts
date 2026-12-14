@@ -1,3 +1,4 @@
+import type { VariableValue } from '@cuttleskin/config';
 import type { TransformationModel } from '../../../model/transformation';
 import { createTranslation } from '../../../translation/factory';
 import { boxPosition, type Point } from '../../../util/geometry';
@@ -19,12 +20,33 @@ function applyInSvgSpace(transform: TransformValue, matrix: DOMMatrixReadOnly): 
   };
 }
 
+/**
+ * Point values of a `translate` or `scale` transformation. With `axis`, the frames hold single
+ * numbers for that axis and the other axis keeps `neutral` (0 for moves, 1 for scaling).
+ */
+function pointValues(
+  model: TransformationModel<Point>,
+  neutral: number,
+): (value: VariableValue | null | undefined) => Point {
+  const axis = model.config.axis;
+  if (axis === 'x' || axis === 'y') {
+    const numbers = model as unknown as TransformationModel<number>;
+    const translation = createTranslation(model.variable.type, numbers.frames, interpolateNumber);
+    return (value) => {
+      const single = translation(value, numbers.defaultValue(neutral));
+      return axis === 'x' ? { x: single, y: neutral } : { x: neutral, y: single };
+    };
+  }
+  const translation = createTranslation(model.variable.type, model.frames, interpolatePoint);
+  return (value) => translation(value, model.defaultValue({ x: neutral, y: neutral }));
+}
+
 /** Moves the element by a point value in `<svg>` coordinates. */
 export function translate(model: TransformationModel<Point>): TransformType<Point, 'transform'> {
-  const translation = createTranslation(model.variable.type, model.frames, interpolatePoint);
+  const values = pointValues(model, 0);
   return {
     attributes: ['transform'],
-    calculate: (value) => translation(value, model.defaultValue({ x: 0, y: 0 })),
+    calculate: values,
     interpolate: interpolatePoint,
     apply: (offset, { transform }) => ({
       transform: applyInSvgSpace(transform, new DOMMatrix().translate(offset.x, offset.y)),
@@ -58,10 +80,10 @@ export function rotate(
 export function scale(
   model: TransformationModel<Point>,
 ): TransformType<Point, 'transform' | 'bbox'> {
-  const translation = createTranslation(model.variable.type, model.frames, interpolatePoint);
+  const values = pointValues(model, 1);
   return {
     attributes: ['transform', 'bbox'],
-    calculate: (value) => translation(value, model.defaultValue({ x: 1, y: 1 })),
+    calculate: values,
     interpolate: interpolatePoint,
     apply: (factor, { transform, bbox }) => {
       const pivot = boxPosition(bbox, model.config.origin);

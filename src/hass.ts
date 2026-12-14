@@ -23,6 +23,17 @@ export interface HomeAssistant {
   readonly callApi?: <T>(method: 'GET' | 'POST', path: string) => Promise<T>;
   /** WebSocket command, e.g. `auth/sign_path` for image URLs that cannot send the token. */
   readonly callWS?: <T>(message: Readonly<Record<string, unknown>>) => Promise<T>;
+  /** WebSocket connection of the frontend; used for subscriptions such as `history/stream`. */
+  readonly connection?: HassConnection;
+}
+
+/** The part of the frontend's WebSocket connection (home-assistant-js-websocket) used here. */
+export interface HassConnection {
+  /** Subscribes; resolves with a function that ends the subscription. */
+  subscribeMessage(
+    callback: (message: unknown) => void,
+    message: Readonly<Record<string, unknown>>,
+  ): Promise<() => Promise<void>>;
 }
 
 /** Entry in `window.customCards`, read by the card picker. */

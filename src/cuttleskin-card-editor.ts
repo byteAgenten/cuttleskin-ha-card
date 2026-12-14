@@ -2,6 +2,14 @@ import { parseGraphicConfigJson, type VariableConfig } from '@cuttleskin/runtime
 import { ACTION_GESTURES, type ActionGesture } from './card-config';
 import { INTEGRATION_ENABLED } from './features';
 import type { HomeAssistant } from './hass';
+import {
+  HISTORY_SOURCES,
+  STATISTIC_PERIODS,
+  STATISTIC_TYPES,
+  type HistorySource,
+  type StatisticPeriod,
+  type StatisticType,
+} from './history';
 import { errorText, graphicPath, type IntegrationGraphic } from './integration';
 import { cardLanguage, message, type CardLanguage, type MessageKey } from './messages';
 
@@ -13,6 +21,31 @@ const FORM_TIMEOUT = 3000;
 const VARIABLE_FIELD = 'var:';
 /** Prefix of the form sections for the actions of an element, e.g. `act:livingRoomLamp`. */
 const ACTION_FIELD = 'act:';
+/** Prefix of the form sections for the history of a time series variable, e.g. `hist:power`. */
+const HISTORY_FIELD = 'hist:';
+/** Time range of a time series variable that has none yet. */
+const DEFAULT_WINDOW = '24h';
+const WINDOW_CHOICES = ['30m', '1h', '6h', '12h', '24h', '48h', '7d', '30d', '90d', '365d'];
+const OFFSET_CHOICES = ['1d', '7d', '30d'];
+const STATISTIC_LABELS: Readonly<Record<StatisticType, MessageKey>> = {
+  mean: 'statisticMean',
+  min: 'statisticMin',
+  max: 'statisticMax',
+  sum: 'statisticSum',
+  change: 'statisticChange',
+};
+const PERIOD_LABELS: Readonly<Record<StatisticPeriod, MessageKey>> = {
+  '5minute': 'period5minute',
+  hour: 'periodHour',
+  day: 'periodDay',
+  week: 'periodWeek',
+  month: 'periodMonth',
+};
+const SOURCE_LABELS: Readonly<Record<HistorySource, MessageKey>> = {
+  auto: 'sourceAuto',
+  states: 'sourceStates',
+  statistics: 'sourceStatistics',
+};
 
 /** Texts of the fixed form fields and of the fields in an action section. */
 const LABELS: Readonly<Record<string, MessageKey>> = {
@@ -24,6 +57,11 @@ const LABELS: Readonly<Record<string, MessageKey>> = {
   tap_action: 'labelTapAction',
   hold_action: 'labelHoldAction',
   double_tap_action: 'labelDoubleTapAction',
+  window: 'labelWindow',
+  offset: 'labelOffset',
+  source: 'labelSource',
+  statistic: 'labelStatistic',
+  period: 'labelPeriod',
 };
 
 /**
@@ -112,6 +150,10 @@ function describeVariable(language: CardLanguage, variable: VariableConfig): str
       return message(language, 'typeBoolean');
     case 'text':
       return message(language, 'typeText');
+    case 'series':
+      return message(language, 'typeSeries');
+    case 'xy':
+      return message(language, 'typeXy');
   }
 }
 
@@ -262,16 +304,55 @@ export class CuttleskinCardEditor extends HTMLElement {
         name: 'aspect_ratio',
         selector: { number: { min: 0.1, max: 10, step: 0.01, mode: 'box' } },
       },
-      ...this.#variables.map((variable) => ({
-        name: `${VARIABLE_FIELD}${variable.name}`,
-        selector: { entity: {} },
-      })),
+      ...this.#variables.flatMap((variable): FormField[] => [
+        { name: `${VARIABLE_FIELD}${variable.name}`, selector: { entity: {} } },
+        ...(variable.type === 'series'
+          ? [
+              {
+                type: 'expandable' as const,
+                name: `${HISTORY_FIELD}${variable.name}`,
+                title: this.#text('historyOf', { name: variable.name }),
+                schema: this.#historyFields(),
+              },
+            ]
+          : []),
+      ]),
       ...this.#actionElements.map(({ name, gestures }): FormField => ({
         type: 'expandable',
         name: `${ACTION_FIELD}${name}`,
         title: this.#text('actionsOf', { name }),
         schema: actionSectionFields(gestures),
       })),
+    ];
+  }
+
+  /** Fields of the history section of a time series variable. */
+  #historyFields(): FormField[] {
+    const select = (options: readonly { value: string; label: string }[], custom = false) => ({
+      select: { mode: 'dropdown', options, ...(custom ? { custom_value: true } : {}) },
+    });
+    const plain = (values: readonly string[]) => values.map((value) => ({ value, label: value }));
+    return [
+      { name: 'window', selector: select(plain(WINDOW_CHOICES), true) },
+      { name: 'offset', selector: select(plain(OFFSET_CHOICES), true) },
+      {
+        name: 'source',
+        selector: select(
+          HISTORY_SOURCES.map((value) => ({ value, label: this.#text(SOURCE_LABELS[value]) })),
+        ),
+      },
+      {
+        name: 'statistic',
+        selector: select(
+          STATISTIC_TYPES.map((value) => ({ value, label: this.#text(STATISTIC_LABELS[value]) })),
+        ),
+      },
+      {
+        name: 'period',
+        selector: select(
+          STATISTIC_PERIODS.map((value) => ({ value, label: this.#text(PERIOD_LABELS[value]) })),
+        ),
+      },
     ];
   }
 
@@ -307,6 +388,14 @@ export class CuttleskinCardEditor extends HTMLElement {
       const source = sources[variable.name];
       data[`${VARIABLE_FIELD}${variable.name}`] =
         typeof source === 'string' ? source : isRecord(source) ? source.entity : undefined;
+      if (variable.type === 'series') {
+        const history = isRecord(source) ? source.history : undefined;
+        data[`${HISTORY_FIELD}${variable.name}`] = isRecord(history)
+          ? history
+          : typeof history === 'string'
+            ? { window: history }
+            : {};
+      }
     }
     const actions = isRecord(this.#config.actions) ? this.#config.actions : {};
     for (const { name } of this.#actionElements) {
@@ -352,7 +441,22 @@ export class CuttleskinCardEditor extends HTMLElement {
       if (typeof entity !== 'string' || entity === '') continue;
       const source = previous[variable.name];
       // Options the form does not show (attribute, map) are kept
-      variables[variable.name] = isRecord(source) ? { ...source, entity } : entity;
+      const kept = isRecord(source) ? { ...source, entity } : { entity };
+      if (variable.type === 'series') {
+        // A time series always takes the history; without a range the last 24 hours
+        const section = value[`${HISTORY_FIELD}${variable.name}`];
+        const history = Object.fromEntries(
+          Object.entries(isRecord(section) ? section : {}).filter(
+            ([, field]) => field !== undefined && field !== null && field !== '',
+          ),
+        );
+        variables[variable.name] = {
+          ...kept,
+          history: { ...history, window: history.window ?? DEFAULT_WINDOW },
+        };
+      } else {
+        variables[variable.name] = isRecord(source) ? kept : entity;
+      }
     }
 
     const config: Record<string, unknown> = {

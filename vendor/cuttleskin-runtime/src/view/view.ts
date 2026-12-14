@@ -1,10 +1,46 @@
-import type { GraphicDocument } from '../document/document';
+import { GraphicDocument, type ViewSize } from '../document/document';
 import { animate, type Animation } from '../util/animate';
 import { EASINGS, type Easing } from '../util/easing';
-import { combinedBoundingBox, type Point } from '../util/geometry';
+import { combinedBoundingBox, type Box, type Point } from '../util/geometry';
 import { Observable, type EventSink } from '../util/observable';
 import { PointerControl } from './pointer-control';
 import { Viewport } from './viewport';
+
+/**
+ * What a view shows its visible area on: the SVG content layer of a graphic, or the stage of
+ * a composition.
+ */
+export interface ViewSurface {
+  /** Element whose size is the view size; receives the pointer input. */
+  readonly container: HTMLElement;
+  /** Inner size of the container in pixels. */
+  viewSize(): ViewSize;
+  /** Bounds of the content in content coordinates. */
+  contentBounds(): Box;
+  /** Shows `viewport`; called at most once per animation frame. */
+  show(viewport: Viewport): void;
+  /** Size of the container changed; e.g. to size a content layer. */
+  resized?(viewSize: ViewSize): void;
+  /** Subscribes to content changes, after which the view re-reads the bounds. */
+  onContentChange?(listener: () => void): () => void;
+}
+
+/** Surface of a graphic: the viewport becomes the `viewBox` of the content layer. */
+export function documentSurface(document: GraphicDocument): ViewSurface {
+  return {
+    container: document.container,
+    viewSize: () => document.viewSize(),
+    contentBounds: () => document.contentBounds(),
+    show(viewport) {
+      document.contentLayer.setAttribute('viewBox', viewport.viewBox);
+    },
+    resized({ width, height }) {
+      document.contentLayer.setAttribute('width', String(width));
+      document.contentLayer.setAttribute('height', String(height));
+    },
+    onContentChange: (listener) => document.on('contentChange', listener),
+  };
+}
 
 /** Events of the view; bubbled to the parent as `view.<event>`. */
 export type ViewEvents = {
@@ -18,11 +54,12 @@ export type ViewAnimation = boolean | { readonly duration?: number; readonly eas
 const DEFAULT_DURATION = 400;
 
 /**
- * Visible area of the graphic: zooming, panning and fitting the content into the container.
- * Viewport changes are written to the content layer's `viewBox` once per animation frame.
+ * Visible area of a graphic or composition: zooming, panning and fitting the content into the
+ * container. Viewport changes are shown on the surface (for graphics the content layer's
+ * `viewBox`) once per animation frame.
  */
 export class View extends Observable<ViewEvents> {
-  readonly #document: GraphicDocument;
+  readonly #surface: ViewSurface;
   readonly #pointer: PointerControl;
   readonly #resizeObserver: ResizeObserver;
   readonly #unsubscribe: () => void;
@@ -31,20 +68,22 @@ export class View extends Observable<ViewEvents> {
   #animation: Animation | undefined;
   #frameId: number | undefined;
 
-  constructor(document: GraphicDocument, parent?: EventSink) {
+  constructor(target: GraphicDocument | ViewSurface, parent?: EventSink) {
     super(parent, 'view');
-    this.#document = document;
-    this.#pointer = new PointerControl(this, document.container);
-    this.#unsubscribe = document.on('contentChange', () => {
-      this.resize();
-    });
+    const surface = target instanceof GraphicDocument ? documentSurface(target) : target;
+    this.#surface = surface;
+    this.#pointer = new PointerControl(this, surface.container);
+    this.#unsubscribe =
+      surface.onContentChange?.(() => {
+        this.resize();
+      }) ?? (() => undefined);
     this.#resizeObserver = new ResizeObserver(() => {
       // The observer also reports the initial size; only react to actual changes
-      const { width, height } = this.#document.viewSize();
+      const { width, height } = this.#surface.viewSize();
       const current = this.#viewport.viewSize;
       if (width !== current.width || height !== current.height) this.resize();
     });
-    this.#resizeObserver.observe(document.container);
+    this.#resizeObserver.observe(surface.container);
     this.resize();
   }
 
@@ -61,8 +100,8 @@ export class View extends Observable<ViewEvents> {
    * When the content bounds change, the visible area starts at the content's top-left corner.
    */
   resize(): void {
-    const viewSize = this.#document.viewSize();
-    const contentBounds = this.#document.contentBounds();
+    const viewSize = this.#surface.viewSize();
+    const contentBounds = this.#surface.contentBounds();
     const previous = this.#viewport.contentBounds;
     const contentMoved =
       previous.x !== contentBounds.x ||
@@ -70,8 +109,7 @@ export class View extends Observable<ViewEvents> {
       previous.width !== contentBounds.width ||
       previous.height !== contentBounds.height;
 
-    this.#document.contentLayer.setAttribute('width', String(viewSize.width));
-    this.#document.contentLayer.setAttribute('height', String(viewSize.height));
+    this.#surface.resized?.(viewSize);
     this.setViewport(
       this.#viewport
         .with({
@@ -175,7 +213,7 @@ export class View extends Observable<ViewEvents> {
 
   #apply(): void {
     const viewport = this.#viewport;
-    this.#document.contentLayer.setAttribute('viewBox', viewport.viewBox);
+    this.#surface.show(viewport);
     if (this.#applied?.zoomLevel !== viewport.zoomLevel) {
       this.emit('zoomChange', viewport.zoomLevel);
     }

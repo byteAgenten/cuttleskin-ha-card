@@ -15,6 +15,9 @@ export function createTranslation<V>(
       return transition(frames, interpolate);
     case 'boolean':
     case 'text':
+    case 'series':
+    case 'xy':
+      // Chart variables drive no transformations (the parser rejects them); mapping is harmless
       return mapping(frames);
   }
 }

@@ -1,8 +1,8 @@
 import {
   RANGE_ENDS,
   type FramePosition,
+  type ScalarValue,
   type VariableConfig,
-  type VariableValue,
 } from './graphic-config';
 
 /** Whether the position is one of the ends `$min`/`$max` of a number variable's range. */
@@ -14,7 +14,7 @@ export function isRangeEnd(at: FramePosition): at is (typeof RANGE_ENDS)[keyof t
  * Variable value at which a frame is located: `$min`/`$max` resolve to the range of a number
  * variable, all other positions are values of the variable already.
  */
-export function resolveFramePosition(variable: VariableConfig, at: FramePosition): VariableValue {
+export function resolveFramePosition(variable: VariableConfig, at: FramePosition): ScalarValue {
   if (variable.type === 'number') {
     if (at === RANGE_ENDS.min) return variable.minimum;
     if (at === RANGE_ENDS.max) return variable.maximum;

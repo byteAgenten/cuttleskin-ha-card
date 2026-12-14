@@ -2,10 +2,14 @@ import { create, type Graphic } from '@cuttleskin/runtime';
 import {
   assetRoot,
   hasSource,
+  historyPointValue,
   parseCardConfig,
   resolveValue,
+  statisticPointValue,
   type CuttleskinCardConfig,
+  type VariableSource,
 } from './card-config';
+import { HistoryFeed } from './history';
 import { bindElementActions } from './element-actions';
 import { INTEGRATION_ENABLED } from './features';
 import type { HomeAssistant } from './hass';
@@ -32,6 +36,7 @@ const STYLE = `
     padding: 12px 16px;
     color: var(--error-color, #db4437);
     font-size: 0.9em;
+    white-space: pre-line;
   }
   .message[hidden] { display: none; }
   .placeholder {
@@ -93,6 +98,10 @@ export class CuttleskinCard extends HTMLElement {
   readonly #lastValues = new Map<string, unknown>();
   /** Removes the actions bound to the elements of the graphic. */
   #unbindActions: (() => void) | undefined;
+  /** History feeds of time series variables, with the source they were started for. */
+  readonly #feeds = new Map<string, { key: string; feed: HistoryFeed }>();
+  /** Messages of failed history feeds per variable. */
+  readonly #feedErrors = new Map<string, string>();
 
   /** The loaded graphic, e.g. for tests; `undefined` while loading or after an error. */
   get graphic(): Graphic | undefined {
@@ -141,6 +150,15 @@ export class CuttleskinCard extends HTMLElement {
       return;
     }
     this.#update();
+  }
+
+  connectedCallback(): void {
+    // Feeds stop while the card is not shown (e.g. another dashboard view)
+    this.#update();
+  }
+
+  disconnectedCallback(): void {
+    this.#stopFeeds();
   }
 
   /** Height in rows of 50 px for the masonry layout. */
@@ -232,6 +250,7 @@ export class CuttleskinCard extends HTMLElement {
     this.#loadToken = token;
     this.#unbindActions?.();
     this.#unbindActions = undefined;
+    this.#stopFeeds();
     this.#graphic?.destroy();
     this.#graphic = undefined;
     this.#svgAspectRatio = undefined;
@@ -286,12 +305,66 @@ export class CuttleskinCard extends HTMLElement {
     const config = this.#config;
     if (!graphic || !hass || !config) return;
 
+    const fed = new Set<string>();
     for (const [name, source] of Object.entries(config.variables ?? {})) {
-      if (!graphic.variable(name)) continue;
+      const variable = graphic.variable(name);
+      if (!variable) continue;
+      if (source.history && variable.model.type === 'series') {
+        fed.add(name);
+        this.#ensureFeed(name, source, hass);
+        continue;
+      }
       const value = resolveValue(hass.states[source.entity], source);
       if (value === undefined || Object.is(this.#lastValues.get(name), value)) continue;
       this.#lastValues.set(name, value);
       graphic.setValue(name, value);
     }
+    // Variables no longer fed from the history
+    for (const name of [...this.#feeds.keys()]) {
+      if (!fed.has(name)) this.#stopFeed(name);
+    }
+  }
+
+  /** Starts the history feed of a variable, or restarts it after its source changed. */
+  #ensureFeed(name: string, source: VariableSource, hass: HomeAssistant): void {
+    if (!this.isConnected) return;
+    const key = JSON.stringify(source);
+    if (this.#feeds.get(name)?.key === key) return;
+    this.#stopFeed(name);
+    const feed = new HistoryFeed({
+      entity: source.entity,
+      history: source.history ?? { window: '24h' },
+      ...(source.attribute === undefined ? {} : { attribute: source.attribute }),
+      value: (raw) => historyPointValue(raw, source),
+      statisticValue: (value) => statisticPointValue(value, source),
+      onSeries: (series) => {
+        if (this.#feedErrors.delete(name)) this.#showFeedErrors();
+        this.#graphic?.setValue(name, series);
+      },
+      onError: (error) => {
+        this.#feedErrors.set(
+          name,
+          this.#text('historyFailed', { entity: source.entity, reason: errorText(error) }),
+        );
+        this.#showFeedErrors();
+      },
+    });
+    this.#feeds.set(name, { key, feed });
+    feed.start(hass);
+  }
+
+  #stopFeed(name: string): void {
+    this.#feeds.get(name)?.feed.stop();
+    this.#feeds.delete(name);
+    if (this.#feedErrors.delete(name)) this.#showFeedErrors();
+  }
+
+  #stopFeeds(): void {
+    for (const name of [...this.#feeds.keys()]) this.#stopFeed(name);
+  }
+
+  #showFeedErrors(): void {
+    const texts = [...this.#feedErrors.values()];
+    this.#showMessage(texts.length > 0 ? texts.join('\n') : undefined);
   }
 }

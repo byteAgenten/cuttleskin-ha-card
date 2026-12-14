@@ -1,4 +1,10 @@
-import type { VariableConfig, VariableType, VariableValue } from '@cuttleskin/config';
+import {
+  normalizeSeries,
+  normalizeXy,
+  type VariableConfig,
+  type VariableType,
+  type VariableValue,
+} from '@cuttleskin/config';
 
 function parseNumber(value: string): number | null {
   const parsed = parseFloat(value);
@@ -25,6 +31,19 @@ export function convertValue(value: unknown, type: VariableType): VariableValue 
       if (typeof value === 'string') return value;
       if (typeof value === 'number' || typeof value === 'boolean') return String(value);
       return null;
+    case 'series':
+    case 'xy': {
+      const normalize = type === 'series' ? normalizeSeries : normalizeXy;
+      // Also accepts JSON text, e.g. from attributes or form fields
+      if (typeof value === 'string') {
+        try {
+          return normalize(JSON.parse(value));
+        } catch {
+          return null;
+        }
+      }
+      return normalize(value);
+    }
   }
 }
 
@@ -37,10 +56,17 @@ export function sanitizeValue(
   return Math.min(Math.max(value, config.minimum), config.maximum);
 }
 
-/** Display text of a value; numbers are rounded to integers. */
+/** Display text of a value; numbers are rounded to integers, series give their last value. */
 export function formatValue(value: VariableValue | null): string {
   if (value === null) return '';
   if (typeof value === 'number') return String(Math.round(value));
+  if (typeof value === 'object') {
+    for (let i = value.points.length - 1; i >= 0; i--) {
+      const v = value.points[i]?.v;
+      if (v !== undefined && v !== null) return String(Math.round(v));
+    }
+    return '';
+  }
   return String(value);
 }
 
@@ -53,5 +79,8 @@ export function domainDefault(config: VariableConfig): VariableValue {
       return false;
     case 'text':
       return '';
+    case 'series':
+    case 'xy':
+      return { points: [] };
   }
 }

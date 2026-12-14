@@ -1,10 +1,12 @@
 import type {
+  ChartConfig,
   ElementConfig,
   GraphicConfig,
   Settings,
   TransformationConfig,
   VariableConfig,
 } from '@cuttleskin/config';
+import { Chart, isChartComplete } from '../chart/chart';
 import type { AssetResolver } from '../util/assets';
 import { createLogger } from '../util/logger';
 import type { EventSink } from '../util/observable';
@@ -43,6 +45,7 @@ export class Runtime {
   #variables = new Map<string, Variable>();
   #elements = new Map<string, RuntimeElement>();
   #transformations: Transformation[] = [];
+  #charts: Chart[] = [];
 
   constructor(context: RuntimeContext) {
     this.#context = context;
@@ -61,6 +64,10 @@ export class Runtime {
     return this.#transformations;
   }
 
+  get charts(): readonly Chart[] {
+    return this.#charts;
+  }
+
   /** Replaces the current configuration; the previous one is destroyed and its DOM changes restored. */
   load(config: GraphicConfig): void {
     this.#clear();
@@ -73,6 +80,8 @@ export class Runtime {
       this.#createTransformation(transformation, context);
     }
     for (const transformation of this.#transformations) transformation.schedule();
+    for (const chart of config.charts ?? []) this.#createChart(chart);
+    for (const chart of this.#charts) chart.schedule();
 
     log.debug(
       `Loaded ${String(this.#variables.size)} variables, ${String(this.#transformations.length)} transformations`,
@@ -123,6 +132,8 @@ export class Runtime {
   }
 
   #clear(): void {
+    for (const chart of this.#charts) chart.destroy();
+    this.#charts = [];
     for (const transformation of this.#transformations) transformation.destroy();
     for (const variable of this.#variables.values()) variable.destroy();
     for (const element of this.#elements.values()) element.destroy();
@@ -161,6 +172,22 @@ export class Runtime {
         `Error initializing transformation: ${config.name ?? `${config.type}_${config.element}`}`,
         error,
       );
+    }
+  }
+
+  #createChart(config: ChartConfig): void {
+    // Unfinished charts are valid and leave the SVG as drawn, including its example ticks
+    if (!isChartComplete(config)) return;
+    const { scheduler, document, events } = this.#context;
+    const context = {
+      scheduler,
+      getVariable: (name: string) => this.getVariable(name),
+      getNode: (id: string) => document.getElement(id),
+    };
+    try {
+      this.#charts.push(new Chart(config, events ? { ...context, events } : context));
+    } catch (error) {
+      log.error(`Error initializing chart: ${config.name ?? config.plot}`, error);
     }
   }
 

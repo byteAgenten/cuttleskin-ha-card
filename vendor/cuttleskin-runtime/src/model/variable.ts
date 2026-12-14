@@ -5,7 +5,7 @@ export interface VariableModel {
   readonly config: VariableConfig;
   readonly name: string;
   readonly type: VariableType;
-  /** Ends of the domain (minimum and maximum, false and true); text has none. */
+  /** Ends of the domain (minimum and maximum, false and true); text and series have none. */
   readonly domainEnds: readonly VariableValue[];
 }
 
@@ -16,6 +16,8 @@ function createDomainEnds(config: VariableConfig): VariableValue[] {
     case 'boolean':
       return [false, true];
     case 'text':
+    case 'series':
+    case 'xy':
       return [];
   }
 }

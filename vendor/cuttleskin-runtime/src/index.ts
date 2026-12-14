@@ -32,6 +32,18 @@ export * from './view/view';
 export * from './view/pointer-control';
 
 export * from './graphic';
+export * from './composition/composition';
+export {
+  IDENTITY_MATRIX,
+  isIdentity,
+  type EffectMatrix,
+  type InstanceEffect,
+} from './composition/instance-motion';
+export * from './raster/rasterize';
+export * from './chart/chart';
+export * from './chart/time-scale';
+export { getTimeZone, onTimeZoneChange, resolveTimeZone, setTimeZone } from './chart/time-zone';
+export * from './chart/value-scale';
 export * from './runtime/variable/value';
 export * from './runtime/variable/variable';
 export * from './runtime/element/attributes';

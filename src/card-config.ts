@@ -1,6 +1,13 @@
 import { INTEGRATION_ENABLED } from './features';
 import { compileFormula, FormulaError } from './formula';
 import type { HassEntity } from './hass';
+import {
+  HISTORY_SOURCES,
+  parseDuration,
+  STATISTIC_PERIODS,
+  STATISTIC_TYPES,
+  type HistoryConfig,
+} from './history';
 import { cardLanguage, message, type MessageKey } from './messages';
 
 /** Value a variable can receive from an entity. */
@@ -15,6 +22,11 @@ export interface VariableSource {
   readonly map?: Readonly<Record<string, SourceValue>>;
   /** Converts the (numeric) value, e.g. `x / 24 * 100`; applied after `map`. */
   readonly formula?: string;
+  /**
+   * For time series variables: the history of the entity instead of its current value. Ignored for
+   * other variable types.
+   */
+  readonly history?: HistoryConfig;
 }
 
 /** Gestures on an element of the graphic, as in the cards of Home Assistant. */
@@ -102,6 +114,7 @@ function parseSource(name: string, value: unknown): VariableSource {
     throw configError('entityMissing', { name });
   }
   const { attribute, map, formula } = value;
+  const history = parseHistory(name, value.history);
   if (attribute !== undefined && typeof attribute !== 'string') {
     throw configError('attributeInvalid', { name });
   }
@@ -122,6 +135,50 @@ function parseSource(name: string, value: unknown): VariableSource {
     ...(attribute === undefined ? {} : { attribute }),
     ...(map === undefined ? {} : { map: map as Record<string, SourceValue> }),
     ...(typeof formula === 'string' ? { formula } : {}),
+    ...(history === undefined ? {} : { history }),
+  };
+}
+
+/** One of `allowed`, or `undefined` for an empty field; throws for other values. */
+function oneOf<T extends string>(
+  name: string,
+  field: string,
+  value: unknown,
+  allowed: readonly T[],
+): T | undefined {
+  // The visual editor writes `null` for cleared fields
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'string' && (allowed as readonly string[]).includes(value)) {
+    return value as T;
+  }
+  throw configError('historyFieldInvalid', { name, field, allowed: allowed.join(', ') });
+}
+
+function duration(name: string, field: string, value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const text = typeof value === 'number' ? `${String(value)}h` : value;
+  if (typeof text !== 'string' || parseDuration(text) === undefined) {
+    throw configError('historyDurationInvalid', { name, field });
+  }
+  return text.trim();
+}
+
+function parseHistory(name: string, value: unknown): HistoryConfig | undefined {
+  if (value === undefined || value === null) return undefined;
+  // Short form `history: 24h`
+  const input = typeof value === 'string' || typeof value === 'number' ? { window: value } : value;
+  if (!isRecord(input)) throw configError('historyInvalid', { name });
+  const window = duration(name, 'window', input.window) ?? '24h';
+  const offset = duration(name, 'offset', input.offset);
+  const source = oneOf(name, 'source', input.source, HISTORY_SOURCES);
+  const statistic = oneOf(name, 'statistic', input.statistic, STATISTIC_TYPES);
+  const period = oneOf(name, 'period', input.period, STATISTIC_PERIODS);
+  return {
+    window,
+    ...(offset === undefined ? {} : { offset }),
+    ...(source === undefined ? {} : { source }),
+    ...(statistic === undefined ? {} : { statistic }),
+    ...(period === undefined ? {} : { period }),
   };
 }
 
@@ -258,7 +315,30 @@ function mappedValue(
   source: VariableSource,
 ): SourceValue | undefined {
   if (!entity) return undefined;
-  const raw = source.attribute === undefined ? entity.state : entity.attributes[source.attribute];
+  return mapRaw(
+    source.attribute === undefined ? entity.state : entity.attributes[source.attribute],
+    source,
+  );
+}
+
+/**
+ * Number of one recorded state or attribute value for a time series, after `map` and `formula`;
+ * `null` (a gap in the line) for missing or non-numeric values.
+ */
+export function historyPointValue(raw: unknown, source: VariableSource): number | null {
+  const value = mapRaw(raw, source);
+  if (value === undefined) return null;
+  if (source.formula !== undefined) return applyFormula(source.formula, value) ?? null;
+  return toNumber(value) ?? null;
+}
+
+/** Number of a statistics value; only `formula` applies (statistics are already numbers). */
+export function statisticPointValue(value: number, source: VariableSource): number | null {
+  if (source.formula === undefined) return value;
+  return applyFormula(source.formula, value) ?? null;
+}
+
+function mapRaw(raw: unknown, source: VariableSource): SourceValue | undefined {
   if (!isSourceValue(raw)) return undefined;
   if (typeof raw !== 'string') return raw;
   if (NO_VALUE_STATES.has(raw)) return undefined;
@@ -271,6 +351,14 @@ function mappedValue(
 
 /** Result of the formula for a value; `true`/`false` count as 1/0. */
 function applyFormula(formula: string, value: SourceValue): number | undefined {
+  const x = toNumber(value);
+  if (x === undefined) return undefined;
+  const result = compileFormula(formula)(x);
+  return Number.isFinite(result) ? result : undefined;
+}
+
+/** `true`/`false` count as 1/0; texts must be a number. */
+function toNumber(value: SourceValue): number | undefined {
   const x =
     typeof value === 'number'
       ? value
@@ -279,7 +367,5 @@ function applyFormula(formula: string, value: SourceValue): number | undefined {
         : value.trim() === ''
           ? NaN
           : Number(value);
-  if (!Number.isFinite(x)) return undefined;
-  const result = compileFormula(formula)(x);
-  return Number.isFinite(result) ? result : undefined;
+  return Number.isFinite(x) ? x : undefined;
 }

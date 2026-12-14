@@ -93,20 +93,21 @@ variables:
     attribute: fuel_level # attribute instead of the state
 ```
 
-| Field          | Required | Meaning                                                                              |
-| -------------- | -------- | ------------------------------------------------------------------------------------ |
-| `svg`          | yes      | URL of the SVG file                                                                  |
-| `config`       | yes      | URL of the cuttleskin configuration (JSON)                                           |
-| `assets`       | no       | URL of the image folder (relative to the SVG); default: `assets/` next to the SVG    |
-| `aspect_ratio` | no       | aspect ratio of the card area; default: from the `viewBox` of the graphic            |
-| `variables`    | no       | name of the cuttleskin variable → entity or `{ entity, attribute?, map?, formula? }` |
-| `actions`      | no       | element name of the graphic → actions on tap, hold and double tap                    |
+| Field          | Required | Meaning                                                                                        |
+| -------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| `svg`          | yes      | URL of the SVG file                                                                            |
+| `config`       | yes      | URL of the cuttleskin configuration (JSON)                                                     |
+| `assets`       | no       | URL of the image folder (relative to the SVG); default: `assets/` next to the SVG              |
+| `aspect_ratio` | no       | aspect ratio of the card area; default: from the `viewBox` of the graphic                      |
+| `variables`    | no       | name of the cuttleskin variable → entity or `{ entity, attribute?, map?, formula?, history? }` |
+| `actions`      | no       | element name of the graphic → actions on tap, hold and double tap                              |
 
 Without `svg` and `config` (new card, preview in the card picker) the card shows the cuttleskin
 logo and a hint.
 
-The visual editor loads the configuration and offers an entity picker per variable. `attribute`,
-`map` and `formula` are only available in the code editor; the visual editor keeps them.
+The visual editor loads the configuration and offers an entity picker per variable, and the
+history settings for time series. `attribute`, `map` and `formula` are only available in the code
+editor; the visual editor keeps them.
 
 ### Converting values with `formula`
 
@@ -172,6 +173,41 @@ actions:
 - The visual editor shows a section "Actions: <name>" per element, with the entity and the
   gestures whose events the graphic reports: `click` → tap, `pointerdown` → hold,
   `dblclick` → double tap.
+
+### History for charts
+
+A time series variable (`series`, the data of a chart) takes the history of its entity from the
+Home Assistant recorder with `history`:
+
+```yaml
+variables:
+  production:
+    entity: sensor.pv_power
+    history:
+      window: 24h # time range up to now: e.g. 30m, 6h, 24h, 7d, 2w
+      offset: 1d # optional: shift into the past, here yesterday
+      source: auto # auto | states | statistics
+      statistic: mean # statistics only: mean | min | max | sum | change
+      period: hour # statistics only: 5minute | hour | day | week | month
+    formula: x / 1000 # applies to every point
+```
+
+Short form: `history: 24h`. Only `window` is needed.
+
+- **`source: auto`** (default): the raw history (every recorded value) up to 24 hours, the
+  long-term statistics above. Entities without statistics (sensors without `state_class`) use the
+  raw history, as far as the recorder keeps it (10 days by default).
+- **`states`:** raw history. For a range ending now the curve follows new values as they arrive;
+  the last value holds until now. With `offset` it is loaded once.
+- **`statistics`:** long-term statistics, `mean` by default, hourly up to 7 days and daily above.
+  For a range ending now they are fetched again every 5 minutes.
+- The time range slides along; older points drop out, and the time axis shows exactly the range.
+- `attribute`, `map` and `formula` apply to every point; what is not a number afterwards (also
+  `unavailable`) becomes a gap. Statistics only use `formula`.
+- `history` is ignored for other variable types. x/y curves (`xy`) are not supported by the card
+  yet.
+- The visual editor shows a section "History: <name>" per time series variable. Choosing only the
+  entity gives the last 24 hours.
 
 ### Size and values
 

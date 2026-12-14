@@ -1,25 +1,42 @@
 import {
   ANCHOR_NAMES,
+  AUTO_TIME_ZONE,
   EASING_NAMES,
+  hasAxis,
+  isChartVariable,
+  isChartVariableType,
   RANGE_ENDS,
+  TRANSFORMATION_AXES,
   TRANSFORMATION_TYPES,
   VARIABLE_TYPES,
   type Anchor,
   type BooleanVariableConfig,
+  type ChartAxisConfig,
+  type ChartConfig,
+  type ChartTimeAxisConfig,
+  type ChartValueAxisConfig,
   type ElementConfig,
   type FrameConfig,
   type FramePosition,
   type GraphicConfig,
   type NumberVariableConfig,
+  type ScalarValue,
+  type ScalarVariableConfig,
+  type ScalarVariableType,
+  type ChartVariableConfig,
+  type SeriesValue,
   type TextVariableConfig,
+  type TransformationAxis,
   type TransformationConfig,
   type TransformationType,
   type TransitionConfig,
   type VariableConfig,
   type VariableType,
   type VariableValue,
+  type XyValue,
 } from '../graphic-config';
 import { resolveFramePosition } from '../frame-position';
+import { normalizeSeries, normalizeXy } from '../series';
 import { IMAGE_RENDERINGS, MODES, type Settings } from '../settings';
 import {
   ConfigError,
@@ -52,10 +69,32 @@ export interface ParseResult {
 
 type Parser<T> = (value: unknown, path: string, issues: IssueCollector) => T | Invalid;
 
-const VARIABLE_VALUE_PARSERS: { readonly [T in VariableType]: Parser<VariableValue> } = {
+const SCALAR_VALUE_PARSERS: { readonly [T in ScalarVariableType]: Parser<ScalarValue> } = {
   number: finiteNumber,
   boolean,
   text: string,
+};
+
+const parseSeries: Parser<SeriesValue> = (value, path, issues) =>
+  normalizeSeries(value) ??
+  issues.add(
+    path,
+    'Expected a list of points { t, v } or an object with points',
+    'config.expectedSeries',
+  );
+
+const parseXy: Parser<XyValue> = (value, path, issues) =>
+  normalizeXy(value) ??
+  issues.add(
+    path,
+    'Expected a list of points { x, v } or an object with points',
+    'config.expectedXy',
+  );
+
+const VARIABLE_VALUE_PARSERS: { readonly [T in VariableType]: Parser<VariableValue> } = {
+  ...SCALAR_VALUE_PARSERS,
+  series: parseSeries,
+  xy: parseXy,
 };
 
 const FRAME_VALUE_PARSERS: { readonly [T in TransformationType]: Parser<unknown> } = {
@@ -95,7 +134,7 @@ function parseFramePosition(
   value: unknown,
   path: string,
   issues: IssueCollector,
-  variable: VariableConfig,
+  variable: ScalarVariableConfig,
 ): FramePosition | Invalid {
   if (value === undefined || value === null) {
     return issues.add(path, 'Missing frame position', 'config.missingFramePosition');
@@ -122,7 +161,7 @@ function parseFramePosition(
     }
     return at;
   }
-  return VARIABLE_VALUE_PARSERS[variable.type](value, path, issues);
+  return SCALAR_VALUE_PARSERS[variable.type](value, path, issues);
 }
 
 function parseVariable(
@@ -171,24 +210,47 @@ function parseVariable(
     }
     result = { ...common, type, minimum, maximum } as NumberVariableConfig;
   } else {
-    result = { ...common, type } as BooleanVariableConfig | TextVariableConfig;
+    result = { ...common, type } as
+      BooleanVariableConfig | TextVariableConfig | ChartVariableConfig;
   }
 
   names.add(name);
   return result;
 }
 
+/**
+ * Number of one axis. A point is accepted as well and counts with its coordinate on that axis:
+ * configurations restricted to an axis while their frames still held points stay usable
+ * instead of losing the whole transformation.
+ */
+function axisNumber(axis: TransformationAxis): Parser<number> {
+  return (value, path, issues) => {
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      const single = (value as Record<string, unknown>)[axis];
+      if (typeof single === 'number') return finiteNumber(single, `${path}.${axis}`, issues);
+    }
+    return finiteNumber(value, path, issues);
+  };
+}
+
+/** Parser of frame values and `default`: single numbers when restricted to one axis. */
+function frameValueParser(
+  type: TransformationType,
+  axis: TransformationAxis | undefined,
+): Parser<unknown> {
+  return axis !== undefined && hasAxis(type) ? axisNumber(axis) : FRAME_VALUE_PARSERS[type];
+}
+
 function parseFrames(
   value: unknown,
   path: string,
   issues: IssueCollector,
-  type: TransformationType,
-  variable: VariableConfig,
+  parseValue: Parser<unknown>,
+  variable: ScalarVariableConfig,
 ): FrameConfig[] | Invalid {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) return expectedType(issues, path, 'array', value);
 
-  const parseValue = FRAME_VALUE_PARSERS[type];
   const result: FrameConfig[] = [];
   // Index of the frame at each resolved position; two frames at one position would compete
   const taken = new Map<VariableValue, number>();
@@ -305,13 +367,25 @@ function parseTransformation(
       { name: variableName },
     );
   }
+  if (isChartVariable(variable)) {
+    return issues.add(
+      joinPath(path, 'variable'),
+      `Variable ${variableName} of type ${variable.type} drives charts, not transformations`,
+      'config.seriesTransformation',
+      { name: variableName },
+    );
+  }
 
   const at = (key: string): string => joinPath(path, key);
   const name = optional(input.name, (v) => nonEmptyString(v, at('name'), issues));
-  const frames = parseFrames(input.frames, at('frames'), issues, type, variable);
-  const fallback = optional(input.default, (v) =>
-    FRAME_VALUE_PARSERS[type](v, at('default'), issues),
-  );
+  // `axis` only applies to `translate` and `scale`; other types ignore it like unknown options
+  const axis = hasAxis(type)
+    ? optional(input.axis, (v) => oneOf(TRANSFORMATION_AXES, v, at('axis'), issues))
+    : undefined;
+  if (axis === INVALID) return INVALID;
+  const parseValue = frameValueParser(type, axis);
+  const frames = parseFrames(input.frames, at('frames'), issues, parseValue, variable);
+  const fallback = optional(input.default, (v) => parseValue(v, at('default'), issues));
   const priority = optional(input.priority, (v) => finiteNumber(v, at('priority'), issues));
   const transition = optional(input.transition, (v) =>
     parseTransition(v, at('transition'), issues),
@@ -352,6 +426,7 @@ function parseTransformation(
     ...(origin === undefined ? {} : { origin }),
     ...(pathId === undefined ? {} : { path: pathId }),
     ...(orient === true ? { orient } : {}),
+    ...(axis === undefined ? {} : { axis }),
   };
 }
 
@@ -386,6 +461,214 @@ function parseElement(
     ...(name === undefined ? {} : { name }),
     ...(events.length ? { events } : {}),
   };
+}
+
+/** Whether `name` is a time zone known to `Intl`, e.g. `Europe/Berlin` or `UTC`. */
+function isTimeZone(name: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: name });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Optional element ID, e.g. a tick template. */
+function optionalId(
+  value: unknown,
+  path: string,
+  issues: IssueCollector,
+): string | undefined | Invalid {
+  return optional(value, (v) => nonEmptyString(v, path, issues));
+}
+
+function parseAxisBase(
+  input: UnknownRecord,
+  path: string,
+  issues: IssueCollector,
+): ChartAxisConfig | Invalid {
+  const majorTick = optionalId(input.majorTick, joinPath(path, 'majorTick'), issues);
+  const minorTick = optionalId(input.minorTick, joinPath(path, 'minorTick'), issues);
+  const maxTicksPath = joinPath(path, 'maxTicks');
+  const maxTicks = optional(input.maxTicks, (v) => {
+    const result = finiteNumber(v, maxTicksPath, issues);
+    if (result === INVALID) return INVALID;
+    return Number.isInteger(result) && result >= 2
+      ? result
+      : issues.add(maxTicksPath, 'Must be a whole number of at least 2', 'config.maxTicksRange');
+  });
+  if (majorTick === INVALID || minorTick === INVALID || maxTicks === INVALID) return INVALID;
+  return {
+    ...(majorTick === undefined ? {} : { majorTick }),
+    ...(minorTick === undefined ? {} : { minorTick }),
+    ...(maxTicks === undefined ? {} : { maxTicks }),
+  };
+}
+
+function parseTimeAxis(
+  value: unknown,
+  path: string,
+  issues: IssueCollector,
+): ChartTimeAxisConfig | Invalid {
+  const input = record(value, path, issues);
+  if (input === INVALID) return INVALID;
+  const base = parseAxisBase(input, path, issues);
+  const zonePath = joinPath(path, 'timeZone');
+  const timeZone = optional(input.timeZone, (v) => {
+    const name = nonEmptyString(v, zonePath, issues);
+    if (name === INVALID) return INVALID;
+    return name === AUTO_TIME_ZONE || isTimeZone(name)
+      ? name
+      : issues.add(zonePath, `Unknown time zone: ${name}`, 'config.unknownTimeZone', { name });
+  });
+  if (base === INVALID || timeZone === INVALID) return INVALID;
+  return { ...base, ...(timeZone === undefined ? {} : { timeZone }) };
+}
+
+function parseValueAxis(
+  value: unknown,
+  path: string,
+  issues: IssueCollector,
+): ChartValueAxisConfig | Invalid {
+  const input = record(value, path, issues);
+  if (input === INVALID) return INVALID;
+  const base = parseAxisBase(input, path, issues);
+  const minimum = optional(input.minimum, (v) =>
+    finiteNumber(v, joinPath(path, 'minimum'), issues),
+  );
+  const maximum = optional(input.maximum, (v) =>
+    finiteNumber(v, joinPath(path, 'maximum'), issues),
+  );
+  if (base === INVALID || minimum === INVALID || maximum === INVALID) return INVALID;
+  if (minimum !== undefined && maximum !== undefined && maximum <= minimum) {
+    return issues.add(
+      joinPath(path, 'maximum'),
+      'Maximum must be greater than minimum',
+      'config.maximumBelowMinimum',
+    );
+  }
+  return {
+    ...base,
+    ...(minimum === undefined ? {} : { minimum }),
+    ...(maximum === undefined ? {} : { maximum }),
+  };
+}
+
+function parseChart(
+  value: unknown,
+  path: string,
+  issues: IssueCollector,
+  variables: ReadonlyMap<string, VariableConfig>,
+): ChartConfig | Invalid {
+  const input = record(value, path, issues);
+  if (input === INVALID) return INVALID;
+  const at = (key: string): string => joinPath(path, key);
+
+  const variableName = nonEmptyString(input.variable, at('variable'), issues);
+  // A chart may be unfinished: without plot area (and line or area) it is kept but draws nothing,
+  // so the editor can store it while the roles are being assigned
+  const plot = optionalId(input.plot, at('plot'), issues);
+  if (variableName === INVALID || plot === INVALID) return INVALID;
+  const variable = variables.get(variableName);
+  if (!variable) {
+    return issues.add(
+      at('variable'),
+      `Unknown variable: ${variableName}`,
+      'config.unknownVariable',
+      {
+        name: variableName,
+      },
+    );
+  }
+  if (!isChartVariableType(variable.type)) {
+    return issues.add(
+      at('variable'),
+      `Chart needs a series or xy variable: ${variableName}`,
+      'config.expectedSeriesVariable',
+      { name: variableName },
+    );
+  }
+  const xy = variable.type === 'xy';
+  // The axis along the data follows the type of the variable: time for series, x for xy
+  const wrongAxis = xy ? 'timeAxis' : 'xAxis';
+  if (input[wrongAxis] !== undefined) {
+    return issues.add(
+      at(wrongAxis),
+      xy
+        ? 'An xy chart has an xAxis, not a timeAxis'
+        : 'A series chart has a timeAxis, not an xAxis',
+      'config.chartAxisMismatch',
+      { name: variableName, type: variable.type },
+    );
+  }
+
+  const name = optional(input.name, (v) => nonEmptyString(v, at('name'), issues));
+  const series = optionalId(input.series, at('series'), issues);
+  const area = optionalId(input.area, at('area'), issues);
+  const point = optionalId(input.point, at('point'), issues);
+  const timeAxis = optional(input.timeAxis, (v) => parseTimeAxis(v, at('timeAxis'), issues));
+  const xAxis = optional(input.xAxis, (v) => parseValueAxis(v, at('xAxis'), issues));
+  const valueAxis = optional(input.valueAxis, (v) => parseValueAxis(v, at('valueAxis'), issues));
+  const pointX =
+    !xy && input.pointX !== undefined
+      ? issues.add(at('pointX'), 'Only xy charts have a pointX', 'config.pointXNeedsXy')
+      : optional(input.pointX, (v) => numberVariableName(v, at('pointX'), issues, variables));
+  const pointValue = optional(input.pointValue, (v) =>
+    numberVariableName(v, at('pointValue'), issues, variables),
+  );
+  const before = issues.issues.length;
+  const placeholders = list(input.placeholders, at('placeholders'), issues, (v, p) =>
+    nonEmptyString(v, p, issues),
+  );
+  if (
+    name === INVALID ||
+    series === INVALID ||
+    area === INVALID ||
+    point === INVALID ||
+    timeAxis === INVALID ||
+    xAxis === INVALID ||
+    valueAxis === INVALID ||
+    pointX === INVALID ||
+    pointValue === INVALID ||
+    issues.issues.length > before
+  ) {
+    return INVALID;
+  }
+
+  return {
+    ...(name === undefined ? {} : { name }),
+    variable: variableName,
+    ...(plot === undefined ? {} : { plot }),
+    ...(series === undefined ? {} : { series }),
+    ...(area === undefined ? {} : { area }),
+    ...(point === undefined ? {} : { point }),
+    ...(pointX === undefined ? {} : { pointX }),
+    ...(pointValue === undefined ? {} : { pointValue }),
+    ...(timeAxis === undefined ? {} : { timeAxis }),
+    ...(xAxis === undefined ? {} : { xAxis }),
+    ...(valueAxis === undefined ? {} : { valueAxis }),
+    ...(placeholders.length ? { placeholders } : {}),
+  };
+}
+
+/** Name of a number variable, e.g. the position of a chart's point. */
+function numberVariableName(
+  value: unknown,
+  path: string,
+  issues: IssueCollector,
+  variables: ReadonlyMap<string, VariableConfig>,
+): string | Invalid {
+  const name = nonEmptyString(value, path, issues);
+  if (name === INVALID) return INVALID;
+  const variable = variables.get(name);
+  if (!variable) {
+    return issues.add(path, `Unknown variable: ${name}`, 'config.unknownVariable', { name });
+  }
+  return variable.type === 'number'
+    ? name
+    : issues.add(path, `Expected a number variable: ${name}`, 'config.expectedNumberVariable', {
+        name,
+      });
 }
 
 function parseSettings(
@@ -426,6 +709,9 @@ export function parseGraphicConfig(input: unknown): ParseResult {
   const transformations = list(root.transformations, 'transformations', issues, (v, p) =>
     parseTransformation(v, p, issues, variablesByName),
   );
+  const charts = list(root.charts, 'charts', issues, (v, p) =>
+    parseChart(v, p, issues, variablesByName),
+  );
   const elementIds = new Set<string>();
   const elements = list(root.elements, 'elements', issues, (v, p) =>
     parseElement(v, p, issues, elementIds),
@@ -435,6 +721,7 @@ export function parseGraphicConfig(input: unknown): ParseResult {
   const config: GraphicConfig = {
     variables,
     transformations,
+    ...(charts.length ? { charts } : {}),
     ...(elements.length ? { elements } : {}),
     ...(settings === undefined || settings === INVALID ? {} : { settings }),
   };

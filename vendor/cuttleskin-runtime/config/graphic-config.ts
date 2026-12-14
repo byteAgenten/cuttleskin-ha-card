@@ -18,18 +18,64 @@ export const EASING_NAMES = [
 
 export type EasingName = (typeof EASING_NAMES)[number];
 
-export const VARIABLE_TYPES = ['number', 'boolean', 'text'] as const;
+export const VARIABLE_TYPES = ['number', 'boolean', 'text', 'series', 'xy'] as const;
 
 export type VariableType = (typeof VARIABLE_TYPES)[number];
+
+/** Variable types whose values are lists of points; they feed charts, not transformations. */
+export type ChartVariableType = 'series' | 'xy';
+
+export const CHART_VARIABLE_TYPES: readonly ChartVariableType[] = ['series', 'xy'];
+
+/** Whether values of the type are lists of points for charts (`series`, `xy`). */
+export function isChartVariableType(type: VariableType): type is ChartVariableType {
+  return type === 'series' || type === 'xy';
+}
+
+/** Variable types whose values are single values, i.e. all types that drive transformations. */
+export type ScalarVariableType = Exclude<VariableType, ChartVariableType>;
+
+/** One point of a series: time in milliseconds since 1970 and value; `null` marks a gap. */
+export interface SeriesPoint {
+  readonly t: number;
+  readonly v: number | null;
+}
+
+/**
+ * Value of a `series` variable: points sorted by time (each time once) and the optional time
+ * range of the time axis, in milliseconds since 1970. Without `from`/`to` the axis spans the
+ * points.
+ */
+export interface SeriesValue {
+  readonly from?: number;
+  readonly to?: number;
+  readonly points: readonly SeriesPoint[];
+}
+
+/** One point of an x/y curve: position on the x axis and value; `null` marks a gap. */
+export interface XyPoint {
+  readonly x: number;
+  readonly v: number | null;
+}
+
+/** Value of an `xy` variable: points sorted by x (each x once), e.g. power over speed. */
+export interface XyValue {
+  readonly points: readonly XyPoint[];
+}
 
 /** Maps each variable type to the JavaScript type of its values. */
 export interface VariableValueByType {
   number: number;
   boolean: boolean;
   text: string;
+  series: SeriesValue;
+  xy: XyValue;
 }
 
 export type VariableValue = VariableValueByType[VariableType];
+
+/** Value of a variable of a scalar type (number, boolean, text). */
+export type ScalarValue = VariableValueByType[ScalarVariableType];
 
 /** Reserved frame names generated from the variable domain. */
 /** Positions at the ends of a number variable's range; frames there follow range changes. */
@@ -45,7 +91,7 @@ export type RangeEnd = (typeof RANGE_ENDS)[keyof typeof RANGE_ENDS];
  * number variables (see `RangeEnd`), `false`/`true` for boolean variables, the text for text
  * variables.
  */
-export type FramePosition = VariableValue;
+export type FramePosition = ScalarValue;
 
 /** Properties shared by all variable configurations. */
 interface VariableConfigBase<T extends VariableType> {
@@ -64,7 +110,36 @@ export type BooleanVariableConfig = VariableConfigBase<'boolean'>;
 
 export type TextVariableConfig = VariableConfigBase<'text'>;
 
-export type VariableConfig = NumberVariableConfig | BooleanVariableConfig | TextVariableConfig;
+/**
+ * Time series, shown by charts (see `ChartConfig`). The value always comes complete from
+ * outside; `defaultValue` serves as sample data. Series variables drive no transformations.
+ */
+export type SeriesVariableConfig = VariableConfigBase<'series'>;
+
+/**
+ * Curve over a numeric x axis instead of time (e.g. engine power over speed), shown by charts
+ * with an `xAxis`. Like `series`, the value comes complete from outside and drives no
+ * transformations.
+ */
+export type XyVariableConfig = VariableConfigBase<'xy'>;
+
+export type VariableConfig =
+  | NumberVariableConfig
+  | BooleanVariableConfig
+  | TextVariableConfig
+  | SeriesVariableConfig
+  | XyVariableConfig;
+
+/** Variable configuration of a chart type, see `ChartVariableType`. */
+export type ChartVariableConfig = SeriesVariableConfig | XyVariableConfig;
+
+/** Variable configuration of a scalar type, see `ScalarVariableType`. */
+export type ScalarVariableConfig = Exclude<VariableConfig, ChartVariableConfig>;
+
+/** Whether the variable feeds charts (`series`, `xy`) rather than transformations. */
+export function isChartVariable(variable: VariableConfig): variable is ChartVariableConfig {
+  return isChartVariableType(variable.type);
+}
 
 /**
  * Value a transformation takes at a position of its variable. Between the frames of a number
@@ -103,6 +178,16 @@ export const TRANSFORMATION_TYPES = [
 ] as const;
 
 export type TransformationType = (typeof TRANSFORMATION_TYPES)[number];
+
+export const TRANSFORMATION_AXES = ['x', 'y'] as const;
+
+/** Single axis that a `translate` or `scale` transformation changes, see `axis`. */
+export type TransformationAxis = (typeof TRANSFORMATION_AXES)[number];
+
+/** Whether a transformation of `type` can be restricted to one axis. */
+export function hasAxis(type: TransformationType): type is 'translate' | 'scale' {
+  return type === 'translate' || type === 'scale';
+}
 
 export const ANCHOR_NAMES = [
   'center',
@@ -151,6 +236,12 @@ export interface TransformationConfig<V = unknown> {
    * drawn facing right (positive x axis); default `false`.
    */
   readonly orient?: boolean;
+  /**
+   * `translate` and `scale` only: the transformation changes just this axis, and frame values
+   * and `default` are single numbers instead of `{ x, y }`. Without it both axes change, e.g.
+   * for a diagonal move. So two variables can drive x and y of one element independently.
+   */
+  readonly axis?: TransformationAxis;
   /** Further type specific options. */
   readonly [option: string]: unknown;
 }
@@ -169,10 +260,78 @@ export interface ElementConfig {
   readonly events?: readonly string[];
 }
 
+/** Time zone value meaning: the one set by the application, else the one of the device. */
+export const AUTO_TIME_ZONE = 'auto';
+
+/**
+ * Ticks of one chart axis. The runtime copies the drawn templates (groups of tick line, optional
+ * label and optional grid line) for every tick; the templates themselves are hidden.
+ */
+export interface ChartAxisConfig {
+  /** ID of the template of labeled ticks. Its first `<tspan>` or `<text>` receives the label. */
+  readonly majorTick?: string;
+  /** ID of the template of the ticks between two major ticks. */
+  readonly minorTick?: string;
+  /** Most major ticks on the axis; default 6. */
+  readonly maxTicks?: number;
+}
+
+export interface ChartValueAxisConfig extends ChartAxisConfig {
+  /** Fixed lower end; without it the runtime takes it from the data, rounded to a nice value. */
+  readonly minimum?: number;
+  /** Fixed upper end; without it the runtime takes it from the data, rounded to a nice value. */
+  readonly maximum?: number;
+}
+
+export interface ChartTimeAxisConfig extends ChartAxisConfig {
+  /**
+   * IANA name such as `Europe/Berlin`, or `auto` (default): the time zone set by the application
+   * through the runtime, else the time zone of the device.
+   */
+  readonly timeZone?: string;
+}
+
+/**
+ * A chart drawn in the SVG. The configuration only assigns roles to drawn elements; the runtime
+ * adapts them to the data of a `series` variable (time axis) or an `xy` variable (numeric x
+ * axis) without changing their look. Only `variable` is required: an unfinished chart (e.g. while
+ * the editor assigns the roles) is valid and draws nothing until it has a plot area and a line
+ * or an area.
+ */
+export interface ChartConfig {
+  readonly name?: string;
+  /** Name of the `series` or `xy` variable. */
+  readonly variable: string;
+  /** ID of a `<rect>` whose bounds are the plot area: left/right = time or x, bottom/top = values. */
+  readonly plot?: string;
+  /** ID of the `<path>` or `<polyline>` of the data line; `d` or `points` is rewritten. */
+  readonly series?: string;
+  /** ID of a `<path>` for the area below the line, closed to the bottom of the plot area. */
+  readonly area?: string;
+  /** Time axis of a `series` chart. */
+  readonly timeAxis?: ChartTimeAxisConfig;
+  /** Numeric x axis of an `xy` chart; like the value axis with optional fixed ends. */
+  readonly xAxis?: ChartValueAxisConfig;
+  readonly valueAxis?: ChartValueAxisConfig;
+  /**
+   * ID of a drawn marker (e.g. a dot) moved to the current point: its bounding box center is
+   * placed there. Without `pointX`/`pointValue` that is the last point of the data.
+   */
+  readonly point?: string;
+  /** Number variable with the x of the point (`xy` charts only); the value follows the line. */
+  readonly pointX?: string;
+  /** Number variable with the value of the point; else the line's value at its x. */
+  readonly pointValue?: string;
+  /** IDs of drawn example elements (e.g. example ticks) that are hidden while the chart runs. */
+  readonly placeholders?: readonly string[];
+}
+
 /** Root of `cuttleskin.config.json`. */
 export interface GraphicConfig {
   readonly variables: readonly VariableConfig[];
   readonly transformations: readonly TransformationConfig[];
+  /** Charts drawn in the SVG, see `ChartConfig`. */
+  readonly charts?: readonly ChartConfig[];
   readonly elements?: readonly ElementConfig[];
   /** Settings overrides stored with the graphic. */
   readonly settings?: Partial<Settings>;

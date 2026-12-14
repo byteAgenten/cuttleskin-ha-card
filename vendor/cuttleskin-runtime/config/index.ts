@@ -10,3 +10,9 @@ export {
 } from './parse/parse-graphic-config';
 export { upgradeGraphicConfig } from './parse/upgrade-graphic-config';
 export { isSafeUrl } from './safe-url';
+export { normalizeSeries, normalizeXy, parseTime } from './series';
+export * from './composition-config';
+export {
+  parseCompositionConfig,
+  type CompositionParseResult,
+} from './parse/parse-composition-config';
